@@ -29,6 +29,21 @@ MODELS = {
         clip=os.environ.get("QWEN35_CLIP_PATH", ""),
         handler="MTMDChatHandler",
     ),
+    "qwen3vl": dict(
+        model=os.environ.get("QWEN3VL_MODEL_PATH", ""),
+        clip=os.environ.get("QWEN3VL_CLIP_PATH", ""),
+        handler="MTMDChatHandler",
+    ),
+    "qwen38": dict(
+        model=os.environ.get("QWEN38_MODEL_PATH", ""),
+        clip=os.environ.get("QWEN38_CLIP_PATH", ""),
+        handler="MTMDChatHandler",
+    ),
+    "custom": dict(
+        model=os.environ.get("VISION_MODEL_PATH", ""),
+        clip=os.environ.get("VISION_CLIP_PATH", ""),
+        handler=os.environ.get("VISION_HANDLER", "MTMDChatHandler"),
+    ),
 }
 
 def load_taxonomy(path):
@@ -69,10 +84,43 @@ def load_model(name):
                  n_ctx=16384, n_gpu_layers=-1, seed=42, verbose=False)
 
 
-def tag_clip(llm, base_dir, item, taxonomy, per_frame=False):
+NARRATIVE_PROMPT = """These frames are sampled across one clip; each
+is labelled with its timestamp in seconds.
+
+First write a specific narrative of what is visible: who is in the
+frames, what each person is doing at each timestamp, concrete
+physical acts and contact, clothing or nudity, setting, and camera
+angle. Be concrete and literal, like an indexer describing footage
+for a catalogue. Name acts plainly. Do not guess anything not
+visible, and do not describe people beyond what tagging needs.
+
+Then tag the clip using ONLY these tags: {taxonomy}
+
+Intensity scale: {intensity_scale}
+
+Reply with ONLY a JSON object, no other text:
+{{"narrative": "<2-4 sentences, timestamped>", "acts": ["tag", ...],
+"intensity": 1-5, "participants": <count of people visible>,
+"confidence": 0.0-1.0, "evidence": [{{"tag": "tag",
+"timestamp": <seconds>}}, ...], "insufficient_evidence": false}}
+
+Rules: at most 3 acts, the most prominent ones only, and every act
+must be supported by your narrative. Tag only what is clearly
+visible in a frame, never what is implied by setting, clothing, or
+nudity alone. Every act needs an evidence entry with the timestamp
+of a frame showing it. Set insufficient_evidence true and acts
+empty if the frames show nothing taggable. Do not invent tags
+outside the list. Use the full confidence range: 0.9 or higher
+only when unambiguous.
+{rules}"""
+
+
+def tag_clip(llm, base_dir, item, taxonomy, per_frame=False,
+             narrative=False):
     if per_frame:
         return tag_clip_per_frame(llm, base_dir, item, taxonomy)
-    content = [{"type": "text", "text": PROMPT.format(
+    template = NARRATIVE_PROMPT if narrative else PROMPT
+    content = [{"type": "text", "text": template.format(
         taxonomy=", ".join(taxonomy["tags"]),
         intensity_scale=taxonomy["intensity_scale"],
         rules=taxonomy.get("rules", ""))}]
@@ -110,10 +158,13 @@ def tag_clip(llm, base_dir, item, taxonomy, per_frame=False):
                      "confidence", "evidence",
                      "insufficient_evidence"],
     }
+    if narrative:
+        schema["properties"]["narrative"] = {"type": "string"}
+        schema["required"].insert(0, "narrative")
     resp = llm.create_chat_completion(
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": content}],
-        temperature=0.1, max_tokens=1024,
+        temperature=0.1, max_tokens=1536 if narrative else 1024,
         response_format={"type": "json_object", "schema": schema})
     elapsed = round(time.time() - start, 1)
     raw = resp["choices"][0]["message"]["content"] or ""
@@ -187,6 +238,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--per-frame", action="store_true")
+    ap.add_argument("--narrative", action="store_true")
     ap.add_argument("--taxonomy", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "taxonomy.json"))
     args = ap.parse_args()
@@ -212,7 +264,8 @@ def main():
         for item in manifest:
             try:
                 raw, elapsed = tag_clip(llm, base_dir, item, taxonomy,
-                                        per_frame=args.per_frame)
+                                        per_frame=args.per_frame,
+                                        narrative=args.narrative)
             except Exception as exc:  # one bad clip must not kill the batch
                 raw, elapsed = "", 0.0
                 print(f"{item['id']}: ERROR {exc}")

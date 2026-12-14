@@ -56,7 +56,7 @@ def grade(truth, rows, taxonomy):
             f"got={sorted(got)} int {t['intensity']}->"
             f"{row['result'].get('intensity')} "
             f"conf={row['result'].get('confidence')} "
-            f"{row['seconds']}s src={t['source']}")
+            f"{row['seconds']}s src={t.get('source','data')}")
     n = len(truth)
     if n == 0:
         print("no truth rows; nothing to grade")
