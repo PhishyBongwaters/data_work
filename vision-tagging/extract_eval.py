@@ -103,15 +103,21 @@ def extract(clip, dest_dir):
              os.path.join(POOL, clip["name"]), "-frames:v", "1",
              "-vf", "scale=512:-2", "-q:v", "3", "-y", out],
             capture_output=True, text=True, timeout=60, env=env)
-        if r.returncode == 0 and os.path.getsize(out) > 1000:
+        if (r.returncode == 0 and os.path.isfile(out)
+                and os.path.getsize(out) > 1000):
             frames.append(dict(file=os.path.basename(out), timestamp=ts))
     return frames
 
 
 def main():
     if os.path.isdir(OUT):
+        if not os.path.exists(os.path.join(OUT, ".vision-eval-pack")):
+            raise SystemExit(
+                f"refusing to wipe {OUT}: no .vision-eval-pack marker; "
+                "delete it manually if it is really an old pack")
         shutil.rmtree(OUT)
     os.makedirs(os.path.join(OUT, "frames"))
+    open(os.path.join(OUT, ".vision-eval-pack"), "w").close()
     clips = select(candidates(), N_CLIPS)
     manifest, truth = [], []
     for i, clip in enumerate(clips, 1):
@@ -119,6 +125,8 @@ def main():
         frames = extract(clip, os.path.join(OUT, "frames", cid))
         if len(frames) < 3:
             print(f"{cid}: only {len(frames)} frames, skipped")
+            shutil.rmtree(os.path.join(OUT, "frames", cid),
+                          ignore_errors=True)
             continue
         manifest.append(dict(id=cid, duration=clip["duration"],
                              frames=[dict(path=f"frames/{cid}/{f['file']}",
@@ -132,12 +140,13 @@ def main():
               f"intensity={clip['intensity']}, source={clip['source']}")
     with open(os.path.join(OUT, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
-    with open(os.path.join(OUT, "truth.json"), "w") as f:
+    truth_path = os.environ.get("EVAL_TRUTH", OUT + "-truth.json")
+    with open(truth_path, "w") as f:
         json.dump(truth, f, indent=1)
     acts = collections.Counter(a for t in truth for a in t["acts"])
     print(f"\n{len(manifest)} clips, act coverage: {dict(acts.most_common())}")
-    print(f"pack at {OUT} (manifest+frames -> inference host; "
-          "truth.json stays here)")
+    print(f"pack at {OUT} (manifest+frames -> inference host); "
+          f"truth at {truth_path} (never ship it)")
 
 
 if __name__ == "__main__":

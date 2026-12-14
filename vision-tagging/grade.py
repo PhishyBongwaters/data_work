@@ -6,15 +6,20 @@ Truth acts are filtered to the vision taxonomy (context/age tags
 are not the vision model's job and do not count against it).
 """
 import json
+import os
 import sys
 
 def load_taxonomy(argv):
     if "--taxonomy" in argv:
         i = argv.index("--taxonomy")
+        if i + 1 >= len(argv):
+            raise SystemExit("usage: grade.py [--taxonomy PATH] "
+                             "truth.json results.jsonl [...]")
         path = argv[i + 1]
         del argv[i:i + 2]
     else:
-        path = "taxonomy.json"
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "taxonomy.json")
     with open(path) as f:
         return set(json.load(f)["tags"])
 
@@ -30,9 +35,11 @@ def grade(truth, rows, taxonomy):
         if not row or not row.get("result"):
             lines.append(f"{t['id']}: NO RESULT (want {sorted(want)})")
             f1s.append(0.0)
+            precisions.append(0.0)
+            recalls.append(0.0)
             continue
         valid += 1
-        got = set(row["result"]["acts"])
+        got = {a for a in row["result"]["acts"] if a in taxonomy}
         tp = len(want & got)
         p = tp / len(got) if got else 0.0
         r = tp / len(want) if want else 0.0
@@ -51,11 +58,14 @@ def grade(truth, rows, taxonomy):
             f"conf={row['result'].get('confidence')} "
             f"{row['seconds']}s src={t['source']}")
     n = len(truth)
+    if n == 0:
+        print("no truth rows; nothing to grade")
+        return
     print("\n".join(lines))
     print(f"\nclips={n} valid_json={valid}/{n} "
           f"macro_F1={sum(f1s)/n:.3f} "
-          f"precision={sum(precisions)/max(len(precisions),1):.3f} "
-          f"recall={sum(recalls)/max(len(recalls),1):.3f} "
+          f"precision={sum(precisions)/n:.3f} "
+          f"recall={sum(recalls)/n:.3f} "
           f"intensity_MAE={sum(int_err)/max(len(int_err),1):.2f} "
           f"mean_seconds={sum(secs)/max(len(secs),1):.1f}")
 
@@ -65,7 +75,15 @@ def main():
     with open(sys.argv[1]) as f:
         truth = json.load(f)
     for path in sys.argv[2:]:
-        rows = [json.loads(line) for line in open(path) if line.strip()]
+        rows = []
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    print(f"skipping malformed line in {path}")
         print(f"\n=== {path} "
               f"({rows[0]['model'] if rows else 'empty'}) ===")
         grade(truth, rows, taxonomy)

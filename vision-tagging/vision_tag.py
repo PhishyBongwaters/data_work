@@ -121,15 +121,16 @@ def tag_clip(llm, base_dir, item, taxonomy, per_frame=False):
 
 
 def parse(raw, taxonomy):
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
+    start = raw.find("{")
+    if start < 0:
         return None
     try:
-        data = json.loads(m.group(0))
+        data, _ = json.JSONDecoder().raw_decode(raw[start:])
     except json.JSONDecodeError:
         return None
-    acts = [a for a in data.get("acts", [])
-            if a in taxonomy["tags"]]
+    raw_acts = data.get("acts")
+    acts = [a for a in raw_acts if a in taxonomy["tags"]][:3] \
+        if isinstance(raw_acts, list) else []
     data["acts"] = acts
     try:
         data["intensity"] = max(1, min(5, int(data["intensity"])))
@@ -209,8 +210,12 @@ def main():
 
     with open(args.out, "w") as out:
         for item in manifest:
-            raw, elapsed = tag_clip(llm, base_dir, item, taxonomy,
-                                per_frame=args.per_frame)
+            try:
+                raw, elapsed = tag_clip(llm, base_dir, item, taxonomy,
+                                        per_frame=args.per_frame)
+            except Exception as exc:  # one bad clip must not kill the batch
+                raw, elapsed = "", 0.0
+                print(f"{item['id']}: ERROR {exc}")
             parsed = parse(raw, taxonomy)
             row = dict(id=item["id"], model=args.model,
                        seconds=elapsed, result=parsed,
