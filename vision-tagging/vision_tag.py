@@ -49,10 +49,14 @@ Reply with ONLY a JSON object, no other text:
 people visible>, "confidence": 0.0-1.0, "evidence": [{{"tag": "tag",
 "timestamp": <seconds>}}, ...], "insufficient_evidence": false}}
 
-Rules: every act in "acts" needs an evidence entry with the timestamp
-of a frame showing it. Set insufficient_evidence true and acts empty
-if the frames show nothing taggable. Do not invent tags outside the
-list."""
+Rules: at most 3 acts, the most prominent ones only. Tag only what
+is clearly visible in a frame, never what is implied by setting,
+clothing, or nudity alone. Every act in "acts" needs an evidence
+entry with the timestamp of a frame showing it. Set
+insufficient_evidence true and acts empty if the frames show
+nothing taggable. Do not invent tags outside the list. Use the
+full confidence range: 0.9 or higher only when unambiguous.
+{rules}"""
 
 
 def load_model(name):
@@ -65,10 +69,13 @@ def load_model(name):
                  n_ctx=16384, n_gpu_layers=-1, seed=42, verbose=False)
 
 
-def tag_clip(llm, base_dir, item, taxonomy):
+def tag_clip(llm, base_dir, item, taxonomy, per_frame=False):
+    if per_frame:
+        return tag_clip_per_frame(llm, base_dir, item, taxonomy)
     content = [{"type": "text", "text": PROMPT.format(
         taxonomy=", ".join(taxonomy["tags"]),
-        intensity_scale=taxonomy["intensity_scale"])}]
+        intensity_scale=taxonomy["intensity_scale"],
+        rules=taxonomy.get("rules", ""))}]
     for frame in item["frames"]:
         path = os.path.join(base_dir, frame["path"])
         with open(path, "rb") as f:
@@ -84,10 +91,30 @@ def tag_clip(llm, base_dir, item, taxonomy):
               + taxonomy.get("system_note", "")
               + " If the frames do not show a tag, you do not "
                 "apply it.")
+    schema = {
+        "type": "object",
+        "properties": {
+            "acts": {"type": "array", "items": {"type": "string"}},
+            "intensity": {"type": "integer"},
+            "participants": {"type": "integer"},
+            "confidence": {"type": "number"},
+            "evidence": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "tag": {"type": "string"},
+                    "timestamp": {"type": "number"}},
+                "required": ["tag", "timestamp"]}},
+            "insufficient_evidence": {"type": "boolean"},
+        },
+        "required": ["acts", "intensity", "participants",
+                     "confidence", "evidence",
+                     "insufficient_evidence"],
+    }
     resp = llm.create_chat_completion(
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": content}],
-        temperature=0.1, max_tokens=512)
+        temperature=0.1, max_tokens=1024,
+        response_format={"type": "json_object", "schema": schema})
     elapsed = round(time.time() - start, 1)
     raw = resp["choices"][0]["message"]["content"] or ""
     return raw, elapsed
@@ -111,12 +138,54 @@ def parse(raw, taxonomy):
     return data
 
 
+def tag_clip_per_frame(llm, base_dir, item, taxonomy):
+    """Tag each frame separately, then aggregate deterministically.
+
+    Small vision models confuse multi-frame prompts; one frame per
+    call is slower but each judgement is simpler and evidence
+    timestamps come for free.
+    """
+    import time as _time
+    start = _time.time()
+    acts, evidence, intensities, participants, confidences = [], [], [], [], []
+    counts = {}
+    for frame in item["frames"]:
+        single = dict(item, frames=[frame])
+        raw, _ = tag_clip(llm, base_dir, single, taxonomy)
+        parsed = parse(raw, taxonomy)
+        if not parsed:
+            continue
+        for act in parsed["acts"]:
+            counts[act] = counts.get(act, 0) + 1
+            if act not in acts:
+                acts.append(act)
+                evidence.append({"tag": act,
+                                 "timestamp": frame["timestamp"]})
+        if parsed.get("intensity"):
+            intensities.append(parsed["intensity"])
+        if parsed.get("participants"):
+            participants.append(parsed["participants"])
+        if parsed.get("confidence") is not None:
+            confidences.append(parsed["confidence"])
+    acts = sorted(acts, key=lambda a: -counts[a])
+    result = {
+        "acts": acts[:3],
+        "intensity": max(intensities) if intensities else None,
+        "participants": max(participants) if participants else None,
+        "confidence": (round(sum(confidences) / len(confidences), 2)
+                       if confidences else None),
+        "evidence": [e for e in evidence if e["tag"] in acts[:3]],
+        "insufficient_evidence": not acts,
+    }
+    return json.dumps(result), round(_time.time() - start, 1)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, choices=sorted(MODELS))
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--per-frame", action="store_true")
     ap.add_argument("--taxonomy", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "taxonomy.json"))
     args = ap.parse_args()
@@ -140,7 +209,8 @@ def main():
 
     with open(args.out, "w") as out:
         for item in manifest:
-            raw, elapsed = tag_clip(llm, base_dir, item, taxonomy)
+            raw, elapsed = tag_clip(llm, base_dir, item, taxonomy,
+                                per_frame=args.per_frame)
             parsed = parse(raw, taxonomy)
             row = dict(id=item["id"], model=args.model,
                        seconds=elapsed, result=parsed,
@@ -154,3 +224,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
