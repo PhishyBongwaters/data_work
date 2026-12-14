@@ -1,0 +1,9 @@
+# Local configuration and data never go in the repo.
+taxonomy.json
+*.db
+*.gguf
+frames/
+truth.json
+manifest.json
+results*.jsonl
+__pycache__/
