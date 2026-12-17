@@ -24,8 +24,26 @@ def load_taxonomy(argv):
         return set(json.load(f)["tags"])
 
 
+def load_rows(path):
+    rows = []
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                print(f"skipping malformed line in {path}")
+                continue
+            if not isinstance(row, dict) or "id" not in row:
+                print(f"skipping row without id in {path}")
+                continue
+            rows.append(row)
+    return rows
+
+
 def grade(truth, rows, taxonomy):
-    by_id = {r["id"]: r for r in rows}
+    by_id = {r["id"]: r for r in rows if isinstance(r, dict) and "id" in r}
     f1s, precisions, recalls, int_err, secs = [], [], [], [], []
     valid = 0
     lines = []
@@ -39,7 +57,7 @@ def grade(truth, rows, taxonomy):
             recalls.append(0.0)
             continue
         valid += 1
-        got = {a for a in row["result"]["acts"] if a in taxonomy}
+        got = {a for a in row["result"].get("acts", []) if a in taxonomy}
         tp = len(want & got)
         p = tp / len(got) if got else 0.0
         r = tp / len(want) if want else 0.0
@@ -47,16 +65,17 @@ def grade(truth, rows, taxonomy):
         precisions.append(p)
         recalls.append(r)
         f1s.append(f1)
-        secs.append(row["seconds"])
-        if row["result"].get("intensity") and t["intensity"]:
+        if "seconds" in row:
+            secs.append(row["seconds"])
+        if row["result"].get("intensity") and t.get("intensity"):
             int_err.append(abs(row["result"]["intensity"]
                                - t["intensity"]))
         lines.append(
             f"{t['id']}: F1={f1:.2f} want={sorted(want)} "
-            f"got={sorted(got)} int {t['intensity']}->"
+            f"got={sorted(got)} int {t.get('intensity')}->"
             f"{row['result'].get('intensity')} "
             f"conf={row['result'].get('confidence')} "
-            f"{row['seconds']}s src={t.get('source','data')}")
+            f"{row.get('seconds', 'NA')}s src={t.get('source','data')}")
     n = len(truth)
     if n == 0:
         print("no truth rows; nothing to grade")
@@ -75,19 +94,52 @@ def main():
     with open(sys.argv[1]) as f:
         truth = json.load(f)
     for path in sys.argv[2:]:
-        rows = []
-        with open(path) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    print(f"skipping malformed line in {path}")
+        rows = load_rows(path)
         print(f"\n=== {path} "
-              f"({rows[0]['model'] if rows else 'empty'}) ===")
+              f"({rows[0].get('model', 'unknown') if rows else 'empty'}) ===")
         grade(truth, rows, taxonomy)
 
 
+def selftest():
+    import contextlib
+    import io
+    import tempfile
+
+    def capture(fn, *a):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn(*a)
+        return buf.getvalue()
+
+    # empty truth does not crash
+    assert "no truth rows" in capture(grade, [], [], {"a"})
+    # missing seconds / intensity / source tolerated
+    truth = [{"id": 1, "acts": ["a"]}]
+    rows = [{"id": 1, "result": {"acts": ["a", "zzz"]}}]
+    out = capture(grade, truth, rows, {"a", "b"})
+    assert "F1=1.00" in out and "NA" in out and "zzz" not in out, out
+    # load_rows skips malformed and id-less rows
+    fd, p = tempfile.mkstemp(suffix=".jsonl")
+    with os.fdopen(fd, "w") as f:
+        f.write('{"result": {"acts": ["a"]}}\n')
+        f.write("not json\n")
+        f.write('{"id": 7, "result": {"acts": ["a"]}}\n')
+    try:
+        loaded = load_rows(p)
+    finally:
+        os.remove(p)
+    assert [r["id"] for r in loaded] == [7], loaded
+    # --taxonomy without a value is a usage error, not IndexError
+    try:
+        load_taxonomy(["grade.py", "--taxonomy"])
+        raise AssertionError("expected SystemExit")
+    except SystemExit:
+        pass
+    print("ALL TESTS PASSED")
+
+
 if __name__ == "__main__":
-    main()
+    if "--selftest" in sys.argv:
+        selftest()
+    else:
+        main()
